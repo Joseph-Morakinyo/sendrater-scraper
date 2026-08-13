@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import re
 import sys
+import time
 from dataclasses import dataclass
 
 import requests
@@ -23,6 +24,19 @@ CORRIDORS = {
     "gbr-nga": ("GBR-United-Kingdom", "NGA-Nigeria"),
     "can-nga": ("CAN-Canada", "NGA-Nigeria"),
 }
+
+SESSION = requests.Session()
+SESSION.headers.update({"User-Agent": UA, "Accept-Language": "en-US,en;q=0.9"})
+
+
+@dataclass(frozen=True)
+class Country:
+    code: str
+    name: str
+
+    @property
+    def slug(self) -> str:
+        return f"{self.code}-{self.name.replace(' ', '-')}"
 
 
 @dataclass
@@ -45,13 +59,31 @@ def labeled_value(block, label: str) -> str:
     return ""
 
 
+def parse_select_countries(soup: BeautifulSoup, select_id: str) -> list[Country]:
+    select = soup.select_one(f"#{select_id}")
+    if not select:
+        return []
+    seen: set[str] = set()
+    countries: list[Country] = []
+    for option in select.find_all("option"):
+        code = (option.get("value") or "").strip()
+        name = option.get_text(strip=True)
+        if not code or not name or code in seen:
+            continue
+        seen.add(code)
+        countries.append(Country(code=code, name=name))
+    return countries
+
+
 def parse_quotes(html: str) -> list[Quote]:
     soup = BeautifulSoup(html, "html.parser")
     quotes: list[Quote] = []
     seen: set[tuple[str, str, str]] = set()
 
     # Desktop rows only — mobile duplicates the same providers.
-    for row in soup.select("div.transaction-item.d-none.d-lg-block, div.transaction-title.d-none.d-lg-block"):
+    for row in soup.select(
+        "div.transaction-item.d-none.d-lg-block, div.transaction-title.d-none.d-lg-block"
+    ):
         link = row.select_one("a.btn-link")
         if not link:
             continue
@@ -90,21 +122,23 @@ def parse_quotes(html: str) -> list[Quote]:
 def fetch(source: str, destination: str, amount: float, currency: str = "") -> str:
     url = f"{BASE}/market-rates/{source}/{destination}"
     params = {"amount": amount, "currency": currency}
-    resp = requests.get(
-        url,
-        params=params,
-        headers={"User-Agent": UA, "Accept-Language": "en-US,en;q=0.9"},
-        timeout=30,
-    )
+    resp = SESSION.get(url, params=params, timeout=30)
     resp.raise_for_status()
     return resp.text
 
 
-def print_table(quotes: list[Quote], amount: float, corridor: str) -> None:
-    if not quotes:
-        print("No quotes parsed. Site markup may have changed.", file=sys.stderr)
-        sys.exit(1)
+def discover_matrix(seed_source: str, seed_destination: str, amount: float) -> tuple[list[Country], list[Country]]:
+    """Load one page and read the From/To country dropdowns."""
+    html = fetch(seed_source, seed_destination, amount)
+    soup = BeautifulSoup(html, "html.parser")
+    sources = parse_select_countries(soup, "source")
+    destinations = parse_select_countries(soup, "destination")
+    if not sources or not destinations:
+        raise RuntimeError("Could not discover source/destination country lists from Sendrater")
+    return sources, destinations
 
+
+def print_table(quotes: list[Quote], amount: float, corridor: str) -> None:
     headers = ("#", "Provider", "Rate", "Fee", "Receives", "Wait")
     rows = [
         (
@@ -126,7 +160,7 @@ def print_table(quotes: list[Quote], amount: float, corridor: str) -> None:
     def fmt(row: tuple[str, ...]) -> str:
         return "  ".join(cell.ljust(widths[i]) for i, cell in enumerate(row))
 
-    print(f"Sendrater  |  {corridor.upper()}  |  amount={amount}")
+    print(f"Sendrater  |  {corridor}  |  amount={amount}")
     print(f"source: {BASE}")
     print()
     print(fmt(headers))
@@ -135,6 +169,68 @@ def print_table(quotes: list[Quote], amount: float, corridor: str) -> None:
         print(fmt(row))
     print()
     print(f"{len(quotes)} providers")
+    print()
+
+
+def run_single(source: str, destination: str, amount: float, currency: str, label: str) -> int:
+    html = fetch(source, destination, amount, currency)
+    quotes = parse_quotes(html)
+    if not quotes:
+        print(f"No quotes for {label} (amount={amount})", file=sys.stderr)
+        return 0
+    print_table(quotes, amount, label)
+    return len(quotes)
+
+
+def run_all(amount: float, currency: str, delay: float) -> None:
+    seed_source, seed_destination = CORRIDORS["usa-nga"]
+    sources, destinations = discover_matrix(seed_source, seed_destination, amount)
+
+    pairs = [
+        (src, dst)
+        for src in sources
+        for dst in destinations
+        if src.code != dst.code
+    ]
+    total = len(pairs)
+    print(
+        f"Discovered {len(sources)} send countries × {len(destinations)} destinations "
+        f"= {total} corridors (amount={amount})",
+        flush=True,
+    )
+    print("This can take a while. Ctrl+C to stop.\n", flush=True)
+
+    with_data = 0
+    empty = 0
+    errors = 0
+    provider_hits = 0
+
+    for i, (src, dst) in enumerate(pairs, 1):
+        label = f"{src.code}→{dst.code}"
+        print(f"[{i}/{total}] {label} ({src.name} → {dst.name})", flush=True)
+        try:
+            html = fetch(src.slug, dst.slug, amount, currency)
+            quotes = parse_quotes(html)
+        except requests.RequestException as exc:
+            errors += 1
+            print(f"  error: {exc}", file=sys.stderr, flush=True)
+        else:
+            if quotes:
+                with_data += 1
+                provider_hits += len(quotes)
+                print_table(quotes, amount, label)
+            else:
+                empty += 1
+                print("  (no providers)", flush=True)
+
+        if delay > 0 and i < total:
+            time.sleep(delay)
+
+    print("=" * 60)
+    print(
+        f"Done. corridors_with_data={with_data}  empty={empty}  "
+        f"errors={errors}  provider_rows={provider_hits}"
+    )
 
 
 def main() -> None:
@@ -143,7 +239,12 @@ def main() -> None:
         "--corridor",
         default="usa-nga",
         choices=sorted(CORRIDORS),
-        help="Corridor key (default: usa-nga)",
+        help="Single corridor key (default: usa-nga). Ignored when --all is set.",
+    )
+    parser.add_argument(
+        "--all",
+        action="store_true",
+        help="Scrape every send→receive country pair listed on Sendrater",
     )
     parser.add_argument("--amount", type=float, default=100.0, help="Send amount (default: 100)")
     parser.add_argument(
@@ -151,12 +252,22 @@ def main() -> None:
         default="",
         help="Optional receive currency override (e.g. NGN)",
     )
+    parser.add_argument(
+        "--delay",
+        type=float,
+        default=0.4,
+        help="Seconds between corridor requests when using --all (default: 0.4)",
+    )
     args = parser.parse_args()
 
+    if args.all:
+        run_all(args.amount, args.currency, args.delay)
+        return
+
     source, destination = CORRIDORS[args.corridor]
-    html = fetch(source, destination, args.amount, args.currency)
-    quotes = parse_quotes(html)
-    print_table(quotes, args.amount, args.corridor)
+    count = run_single(source, destination, args.amount, args.currency, args.corridor.upper())
+    if count == 0:
+        sys.exit(1)
 
 
 if __name__ == "__main__":
