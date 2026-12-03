@@ -2,18 +2,23 @@
 
 Pull remittance comparison rates from [Sendrater](https://www.sendrater.com) and print them in the terminal (provider, rate, fee, amount received, wait time).
 
-Also supports an **hourly VPS job** that scrapes every corridor, writes a CSV, and emails it via Gmail SMTP.
+Also supports an **hourly job** that fills an Excel workbook (`out/rates-*.xlsx`) with rates for every direction in `Rate Scraper format.xlsx` and emails it via Gmail SMTP.
 
 ## Requirements
 
 - Python 3.10+
 - Network access
-- For email job: Gmail account with [App Password](https://myaccount.google.com/apppasswords) (2FA required)
+- For the email job: a Gmail account with 2-Step Verification and an [App Password](https://myaccount.google.com/apppasswords)
+- For the cron wrapper (`run_hourly.sh`): Linux with `flock` (part of `util-linux`, installed on most distros; not on macOS by default)
 
 ## Clone
 
 ```bash
+# HTTPS (works without SSH keys)
+git clone https://github.com/Morakinyo-Joseph/sendrater-scraper.git
+# or SSH
 git clone git@github.com:Morakinyo-Joseph/sendrater-scraper.git
+
 cd sendrater-scraper
 ```
 
@@ -24,6 +29,8 @@ python3 -m venv .venv
 source .venv/bin/activate   # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 ```
+
+Create the virtual environment at `.venv` inside the project folder, as above: `run_hourly.sh` runs `.venv/bin/python` from there.
 
 ## Run (manual)
 
@@ -70,51 +77,90 @@ CSV columns:
 
 `timestamp, from_code, from_name, to_code, to_name, provider, rate, fee, receives, wait, amount`
 
-## Hourly email (bare VPS + cron)
+## Hourly email (Linux server or laptop + cron)
 
-### 1. Configure Gmail
+### 1. Build the workbook once (no email needed)
 
-1. Enable 2-Step Verification on the Gmail account.
-2. Create an [App Password](https://myaccount.google.com/apppasswords).
-3. Copy `.env.example` → `.env` and fill in:
+Check that scraping works before setting up Gmail:
+
+```bash
+source .venv/bin/activate
+python benchmark_sheet.py --output out/test.xlsx
+```
+
+Options: `--amount` (default 100), `--delay` seconds between requests (default 0.25), `--output PATH` (default `out/rates-YYYYMMDD-HHMMSS.xlsx`, UTC time). It prints how many cells were filled; open the file to check it.
+
+### 2. Configure Gmail
+
+1. Enable 2-Step Verification on the Gmail account that will send the mail.
+2. Create an [App Password](https://myaccount.google.com/apppasswords). Your normal Gmail password will not work.
+3. Copy `.env.example` → `.env` and fill it in:
 
 ```bash
 cp .env.example .env
 nano .env
 ```
 
-```env
-GMAIL_USER=you@gmail.com
-GMAIL_APP_PASSWORD=xxxx xxxx xxxx xxxx
-MAIL_TO=you@gmail.com
-SCRAPE_AMOUNT=100
-SCRAPE_DELAY=0.25
-```
+| Variable | Required | Meaning |
+|----------|----------|---------|
+| `GMAIL_USER` | yes | Gmail address that sends the email |
+| `GMAIL_APP_PASSWORD` | yes | The 16-character App Password (spaces are fine) |
+| `MAIL_TO` | yes | Recipient(s); separate several with commas: `a@x.com, b@y.com` |
+| `SCRAPE_AMOUNT` | no | Send amount to quote (default 100) |
+| `SCRAPE_DELAY` | no | Seconds between Sendrater requests (default 0.25) |
 
-### 2. Smoke-test the job once
+### 3. Run the full job once
 
 ```bash
 source .venv/bin/activate
 python hourly_job.py
 ```
 
-The job requests every direction in `Rate Scraper format.xlsx` (both ways), writes `out/rates-YYYYMMDD-HHMMSS.xlsx`, and emails the workbook. Competitor columns: LemFi, Pesa, Africhange, QuickCollect, TapTapSend, CadRemit, Revve, Zobo, Sendwave, Wise, Xe, Remitly, Other. Other stays blank. A blank cell means Sendrater had no quote for that competitor. EUR is quoted as Germany. On failure, a short failure email is attempted.
+The job requests every direction in `Rate Scraper format.xlsx`, writes `out/rates-YYYYMMDD-HHMMSS.xlsx`, and emails the workbook. A blank cell means Sendrater had no quote for that competitor. EUR is quoted as Germany. If no cells are filled, no email is sent and the run counts as failed. On any failure, a short failure email with the error is sent to `MAIL_TO`.
 
-### 3. Cron (hourly, this laptop)
+### 4. Schedule it with cron
 
-Runs at minute 0 of every hour in local time. The log lists the recipient, the send amount, and every direction before any request goes out. A second run will not start if the previous one is still going. If zero cells are filled, the email is not sent.
+Open your crontab:
 
-```cron
-0 * * * * /home/candace/Documents/Folake/run_hourly.sh
+```bash
+crontab -e
 ```
 
-Log: `out/cron.log`
+Add this line, replacing the path with where you cloned the repo (run `pwd` inside the folder to get it):
 
-Keep last N workbooks manually or with a cleanup cron if disk matters:
+```cron
+0 * * * * /path/to/sendrater-scraper/run_hourly.sh
+```
+
+This runs at minute 0 of every hour in the machine's local time. `run_hourly.sh` works from any location, uses `.venv/bin/python`, and skips a run if the previous one is still going.
+
+Log: `out/cron.log`. Each run logs the recipients, the send amount and every direction before any request goes out, then the result.
+
+Optional: delete workbooks older than 7 days every night:
 
 ```cron
 30 3 * * * find /path/to/sendrater-scraper/out -name 'rates-*.xlsx' -mtime +7 -delete
 ```
+
+## Changing the workbook template
+
+`Rate Scraper format.xlsx` controls what the hourly job fetches:
+
+- **Directions** are read from column B, row 3 down, as `XXX to YYY` (e.g. `USD to NGN`). Supported currencies: USD, CAD, EUR, GBP, GHS, NGN. Any other currency stops the job with an error.
+- **Competitor columns** are read from row 2, column C onward. These must all be present: LemFi, Pesa, Africhange, QuickCollect, TapTapSend, CadRemit, Revve, Zobo, Sendwave, Wise, Xe, Remitly. Other columns (such as "Other") are left blank.
+
+To add a currency or competitor, update `CURRENCY_COUNTRY` or `KEEP_COMPETITORS` in `benchmark_sheet.py` as well.
+
+## Troubleshooting
+
+| Symptom | Likely cause |
+|---------|--------------|
+| `Missing required env var: GMAIL_USER` (or another) | `.env` is missing, or the variable is empty. It must be in the project folder. |
+| `SMTPAuthenticationError` / `Username and Password not accepted` | Not using an App Password, or 2-Step Verification is off. |
+| `No rates were filled. Email not sent.` | Sendrater returned nothing (site down, blocked, or its page layout changed). Try `python scrape_rates.py` to check one corridor. |
+| `Missing template` / `Template is missing competitor columns` | `Rate Scraper format.xlsx` was moved, renamed or edited. See [Changing the workbook template](#changing-the-workbook-template). |
+| Cron never runs | Check the path in `crontab -l`, that `run_hourly.sh` is executable (`chmod +x run_hourly.sh`), and look at `out/cron.log`. |
+| `skip: previous run still active` in the log | The last run took more than an hour. Raise the cron interval or lower `SCRAPE_DELAY`. |
 
 ## Notes
 
